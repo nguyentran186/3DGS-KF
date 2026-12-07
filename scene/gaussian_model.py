@@ -27,6 +27,13 @@ try:
 except:
     pass
 
+try:
+    from scene.kalman_optimizer import KalmanPositionOptimizer
+    KALMAN_AVAILABLE = True
+except:
+    KALMAN_AVAILABLE = False
+    KalmanPositionOptimizer = None
+
 class GaussianModel:
 
     def setup_functions(self):
@@ -47,9 +54,10 @@ class GaussianModel:
         self.rotation_activation = torch.nn.functional.normalize
 
 
-    def __init__(self, sh_degree, optimizer_type="default"):
+    def __init__(self, sh_degree, optimizer_type="default", use_kalman=False, kalman_kwargs=None):
         self.active_sh_degree = 0
         self.optimizer_type = optimizer_type
+        self.use_kalman = use_kalman
         self.max_sh_degree = sh_degree  
         self._xyz = torch.empty(0)
         self._features_dc = torch.empty(0)
@@ -61,11 +69,17 @@ class GaussianModel:
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
         self.optimizer = None
+        self.kalman_optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
+        self.kalman_kwargs = kalman_kwargs or {}
         self.setup_functions()
 
     def capture(self):
+        kalman_state = None
+        if self.use_kalman and self.kalman_optimizer is not None:
+            kalman_state = self.kalman_optimizer.get_state_dict()
+        
         return (
             self.active_sh_degree,
             self._xyz,
@@ -79,25 +93,50 @@ class GaussianModel:
             self.denom,
             self.optimizer.state_dict(),
             self.spatial_lr_scale,
+            kalman_state,
         )
     
     def restore(self, model_args, training_args):
-        (self.active_sh_degree, 
-        self._xyz, 
-        self._features_dc, 
-        self._features_rest,
-        self._scaling, 
-        self._rotation, 
-        self._opacity,
-        self.max_radii2D, 
-        xyz_gradient_accum, 
-        denom,
-        opt_dict, 
-        self.spatial_lr_scale) = model_args
+        # Handle both old and new checkpoint formats
+        if len(model_args) == 12:
+            # Old format without Kalman state
+            (self.active_sh_degree, 
+            self._xyz, 
+            self._features_dc, 
+            self._features_rest,
+            self._scaling, 
+            self._rotation, 
+            self._opacity,
+            self.max_radii2D, 
+            xyz_gradient_accum, 
+            denom,
+            opt_dict, 
+            self.spatial_lr_scale) = model_args
+            kalman_state = None
+        else:
+            # New format with Kalman state
+            (self.active_sh_degree, 
+            self._xyz, 
+            self._features_dc, 
+            self._features_rest,
+            self._scaling, 
+            self._rotation, 
+            self._opacity,
+            self.max_radii2D, 
+            xyz_gradient_accum, 
+            denom,
+            opt_dict, 
+            self.spatial_lr_scale,
+            kalman_state) = model_args
+        
         self.training_setup(training_args)
         self.xyz_gradient_accum = xyz_gradient_accum
         self.denom = denom
         self.optimizer.load_state_dict(opt_dict)
+        
+        # Restore Kalman state if available
+        if kalman_state is not None and self.kalman_optimizer is not None:
+            self.kalman_optimizer.load_state_dict(kalman_state)
 
     @property
     def get_scaling(self):
@@ -175,19 +214,44 @@ class GaussianModel:
         exposure = torch.eye(3, 4, device="cuda")[None].repeat(len(cam_infos), 1, 1)
         self._exposure = nn.Parameter(exposure.requires_grad_(True))
 
-    def training_setup(self, training_args):
+    def training_setup(self, training_args, cameras=None):
         self.percent_dense = training_args.percent_dense
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
 
-        l = [
-            {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
-            {'params': [self._features_dc], 'lr': training_args.feature_lr, "name": "f_dc"},
-            {'params': [self._features_rest], 'lr': training_args.feature_lr / 20.0, "name": "f_rest"},
-            {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
-            {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
-            {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
-        ]
+        # Initialize Kalman optimizer if enabled
+        if self.use_kalman and KALMAN_AVAILABLE:
+            self.kalman_optimizer = KalmanPositionOptimizer(
+                num_gaussians=self.get_xyz.shape[0],
+                xyz_init=self.get_xyz,
+                p_init=self.kalman_kwargs.get('p_init', 0.1),
+                p_min=self.kalman_kwargs.get('p_min', 0.001),
+                q_value=self.kalman_kwargs.get('q_value', 1e-6),
+                sigma_image=self.kalman_kwargs.get('sigma_image', 0.01),
+                sigma_c=self.kalman_kwargs.get('sigma_c', 0.01),
+                use_geometric_init=self.kalman_kwargs.get('use_geometric_init', True),
+                cameras=cameras,
+                device='cuda'
+            )
+            # For Kalman, we still need Adam for other parameters but not for xyz
+            # Remove xyz from Adam optimization
+            l = [
+                {'params': [self._features_dc], 'lr': training_args.feature_lr, "name": "f_dc"},
+                {'params': [self._features_rest], 'lr': training_args.feature_lr / 20.0, "name": "f_rest"},
+                {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
+                {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
+                {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
+            ]
+        else:
+            # Standard Adam optimization for all parameters
+            l = [
+                {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
+                {'params': [self._features_dc], 'lr': training_args.feature_lr, "name": "f_dc"},
+                {'params': [self._features_rest], 'lr': training_args.feature_lr / 20.0, "name": "f_rest"},
+                {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
+                {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
+                {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
+            ]
 
         if self.optimizer_type == "default":
             self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
@@ -216,11 +280,53 @@ class GaussianModel:
             for param_group in self.exposure_optimizer.param_groups:
                 param_group['lr'] = self.exposure_scheduler_args(iteration)
 
+        # Skip xyz learning rate update if using Kalman
+        if self.use_kalman and self.kalman_optimizer is not None:
+            return None
+        
         for param_group in self.optimizer.param_groups:
             if param_group["name"] == "xyz":
                 lr = self.xyz_scheduler_args(iteration)
                 param_group['lr'] = lr
                 return lr
+    
+    def kalman_step(self, viewpoint_camera, render_pkg, pipe, bg_color, separate_sh=False, update_covariance=True):
+        """
+        Perform Kalman update for Gaussian positions.
+        
+        Args:
+            viewpoint_camera: Current training camera
+            render_pkg: Output from render() 
+            pipe: Pipeline parameters
+            bg_color: Background color
+            separate_sh: Whether to use separate SH handling
+            update_covariance: Whether to update covariance matrices
+        
+        Returns:
+            update_info: Dictionary with update statistics
+        """
+        if not self.use_kalman or self.kalman_optimizer is None:
+            return {'num_updated': 0}
+        
+        # Sync Kalman state with current _xyz
+        self.kalman_optimizer.xyz = self._xyz
+        
+        # Perform Kalman update
+        xyz_updated, update_info = self.kalman_optimizer.step(
+            viewpoint_camera=viewpoint_camera,
+            render_pkg=render_pkg,
+            pc=self,
+            pipe=pipe,
+            bg_color=bg_color,
+            separate_sh=separate_sh,
+            update_covariance=update_covariance
+        )
+        
+        # Update _xyz with Kalman result
+        with torch.no_grad():
+            self._xyz.copy_(xyz_updated)
+        
+        return update_info
 
     def construct_list_of_attributes(self):
         l = ['x', 'y', 'z', 'nx', 'ny', 'nz']
@@ -344,13 +450,27 @@ class GaussianModel:
             else:
                 group["params"][0] = nn.Parameter(group["params"][0][mask].requires_grad_(True))
                 optimizable_tensors[group["name"]] = group["params"][0]
+        
+        # Add xyz for Kalman case (not in optimizer but needed for densification)
+        if self.use_kalman and self.kalman_optimizer is not None:
+            # xyz is managed by Kalman optimizer, add placeholder
+            pass
+        
         return optimizable_tensors
 
     def prune_points(self, mask):
         valid_points_mask = ~mask
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
-        self._xyz = optimizable_tensors["xyz"]
+        # Handle xyz separately for Kalman vs Adam
+        if self.use_kalman and self.kalman_optimizer is not None:
+            # For Kalman, just apply mask directly
+            self._xyz = self._xyz[valid_points_mask]
+            # Kalman state is handled by handle_pruning call below
+        else:
+            # For Adam, use optimizer-managed tensor
+            self._xyz = optimizable_tensors.get("xyz", self._xyz[valid_points_mask])
+        
         self._features_dc = optimizable_tensors["f_dc"]
         self._features_rest = optimizable_tensors["f_rest"]
         self._opacity = optimizable_tensors["opacity"]
@@ -362,6 +482,10 @@ class GaussianModel:
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
         self.tmp_radii = self.tmp_radii[valid_points_mask]
+
+        # Handle Kalman state for pruned Gaussians
+        if self.use_kalman and self.kalman_optimizer is not None:
+            self.kalman_optimizer.handle_pruning(mask)
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -383,6 +507,12 @@ class GaussianModel:
                 group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
                 optimizable_tensors[group["name"]] = group["params"][0]
 
+        # Handle xyz for Kalman case (not in optimizer)
+        if self.use_kalman and self.kalman_optimizer is not None and "xyz" in tensors_dict:
+            # xyz is managed separately by Kalman optimizer
+            # Just add it to optimizable_tensors for consistency
+            optimizable_tensors["xyz"] = tensors_dict["xyz"]
+        
         return optimizable_tensors
 
     def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii):
@@ -394,7 +524,16 @@ class GaussianModel:
         "rotation" : new_rotation}
 
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
-        self._xyz = optimizable_tensors["xyz"]
+        
+        # Handle xyz separately for Kalman vs Adam
+        if self.use_kalman and self.kalman_optimizer is not None:
+            # For Kalman, concatenate to existing _xyz
+            self._xyz = torch.cat((self._xyz, new_xyz), dim=0)
+            # Kalman state is handled by handle_densification calls
+        else:
+            # For Adam, use optimizer-managed tensor
+            self._xyz = optimizable_tensors["xyz"]
+        
         self._features_dc = optimizable_tensors["f_dc"]
         self._features_rest = optimizable_tensors["f_rest"]
         self._opacity = optimizable_tensors["opacity"]
@@ -429,6 +568,12 @@ class GaussianModel:
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii)
 
+        # Handle Kalman state for new Gaussians
+        if self.use_kalman and self.kalman_optimizer is not None:
+            # New Gaussians inherit parent positions with increased uncertainty
+            parent_indices = torch.where(selected_pts_mask)[0].repeat(N)
+            self.kalman_optimizer.handle_densification(new_xyz, parent_indices)
+
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
 
@@ -448,6 +593,11 @@ class GaussianModel:
         new_tmp_radii = self.tmp_radii[selected_pts_mask]
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
+
+        # Handle Kalman state for new Gaussians
+        if self.use_kalman and self.kalman_optimizer is not None:
+            parent_indices = torch.where(selected_pts_mask)[0]
+            self.kalman_optimizer.handle_densification(new_xyz, parent_indices)
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii):
         grads = self.xyz_gradient_accum / self.denom

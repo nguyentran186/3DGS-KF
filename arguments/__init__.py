@@ -97,6 +97,17 @@ class OptimizationParams(ParamGroup):
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
+        
+        # Kalman optimizer parameters
+        self.use_kalman = False
+        self.kalman_p_init = 0.1
+        self.kalman_p_min = 0.001
+        self.kalman_q_value = 1e-6
+        self.kalman_sigma_image = 0.01
+        self.kalman_sigma_c = 0.01
+        self.kalman_use_geometric_init = True
+        self.kalman_update_interval = 10  # Update every 10 iterations (faster)
+        self.kalman_patch_size = 3
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

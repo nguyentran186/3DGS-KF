@@ -47,9 +47,32 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
-    gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type)
+    
+    # Initialize Gaussian model with optional Kalman optimization
+    use_kalman = getattr(opt, 'use_kalman', False)
+    kalman_kwargs = None
+    if use_kalman:
+        kalman_kwargs = {
+            'p_init': getattr(opt, 'kalman_p_init', 0.1),
+            'p_min': getattr(opt, 'kalman_p_min', 0.001),
+            'q_value': getattr(opt, 'kalman_q_value', 1e-6),
+            'sigma_image': getattr(opt, 'kalman_sigma_image', 0.01),
+            'sigma_c': getattr(opt, 'kalman_sigma_c', 0.01),
+            'use_geometric_init': getattr(opt, 'kalman_use_geometric_init', True),
+        }
+    
+    gaussians = GaussianModel(
+        dataset.sh_degree, 
+        opt.optimizer_type,
+        use_kalman=use_kalman,
+        kalman_kwargs=kalman_kwargs
+    )
     scene = Scene(dataset, gaussians)
-    gaussians.training_setup(opt)
+    
+    # Pass cameras to training_setup for geometric initialization
+    cameras = scene.getTrainCameras()
+    gaussians.training_setup(opt, cameras=cameras if gaussians.use_kalman else None)
+    
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, opt)
@@ -175,15 +198,40 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             # Optimizer step
             if iteration < opt.iterations:
+                # Exposure optimizer (always Adam)
                 gaussians.exposure_optimizer.step()
                 gaussians.exposure_optimizer.zero_grad(set_to_none = True)
-                if use_sparse_adam:
-                    visible = radii > 0
-                    gaussians.optimizer.step(visible, radii.shape[0])
-                    gaussians.optimizer.zero_grad(set_to_none = True)
+                
+                # Position update: Kalman or Adam
+                if gaussians.use_kalman and gaussians.kalman_optimizer is not None:
+                    # Use Kalman update for positions (periodically for efficiency)
+                    if iteration % getattr(opt, 'kalman_update_interval', 10) == 0:
+                        kalman_info = gaussians.kalman_step(
+                            viewpoint_cam, 
+                            render_pkg, 
+                            pipe, 
+                            bg, 
+                            separate_sh=use_sparse_adam
+                        )
+                    # else: skip Kalman update this iteration, Adam will handle other params
+                    
+                    # Adam for other parameters (scale, rotation, opacity, SH)
+                    if use_sparse_adam:
+                        visible = radii > 0
+                        gaussians.optimizer.step(visible, radii.shape[0])
+                        gaussians.optimizer.zero_grad(set_to_none = True)
+                    else:
+                        gaussians.optimizer.step()
+                        gaussians.optimizer.zero_grad(set_to_none = True)
                 else:
-                    gaussians.optimizer.step()
-                    gaussians.optimizer.zero_grad(set_to_none = True)
+                    # Standard Adam for all parameters
+                    if use_sparse_adam:
+                        visible = radii > 0
+                        gaussians.optimizer.step(visible, radii.shape[0])
+                        gaussians.optimizer.zero_grad(set_to_none = True)
+                    else:
+                        gaussians.optimizer.step()
+                        gaussians.optimizer.zero_grad(set_to_none = True)
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
